@@ -1,0 +1,14 @@
+# 虚拟环境
+.venv/
+venv/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# IDE
+.idea/
+
+# 运行生成的 Excel 结果
+气缸响应时间分析_*.xlsx
