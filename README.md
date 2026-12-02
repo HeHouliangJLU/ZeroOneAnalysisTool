@@ -37,7 +37,7 @@ python main.py
 第一列为时间戳，其余列至少包含所选指令列与传感器列，例如：
 
 ```csv
-timestamp,LIR RS_LS_VAL_LOK_SWAP1_STATUS,LIR RS_LS_RH_LOK_SWAP1_REACH
+timestamp,STATUS,REACH
 5000000000,0,0
 5100000000,1,0
 5108500000,1,1
