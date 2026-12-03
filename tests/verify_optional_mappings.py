@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-验证 main.py 已解耦“必须配置全部3组关系对”的限制。
+验证 main.py 的以下能力：
 
-功能：
-  1. 在 test_data/ 下生成测试 CSV（含3组关系对、缺列、科学计数法时间戳等场景）；
-  2. 验证只分析1组、2组、3组时，analyze_single_file / compute_summary 的结果；
-  3. 验证 build_mappings 的勾选/留空/半填规则；
-  4. 验证 Excel 导出的配置页只包含本次实际分析的关系对。
+  1. 可只分析任意 1~3 组“指令列 → 传感器列”关系对；
+  2. 在 Timestamp 差值之外，新增行号差值口径（传感器行号 - 指令行号）；
+  3. Timestamp 与行数单位相互独立：手工填写“1 Timestamp = ? 秒”“1 行 = ? 秒”，
+     留空则只输出原始差值；
+  4. Excel 报告表头与配置页同步更新。
 
 运行：
   .venv/Scripts/python.exe tests/verify_optional_mappings.py
@@ -36,31 +36,42 @@ C2_CMD = 'LIR RS_LS_VAL_LOK_SWAP2_STATUS'
 C2_SEN = 'LIR RS_LS_RH_LOK_SWAP2_REACH'
 C3_CMD = 'LIR RS_LS_VAL_LOK_SWAP3_STATUS'
 C3_SEN = 'LIR RS_LS_RH_LOK_SWAP3_REACH'
+PAD = 'PAD_SIGNAL'
 
-ALL_COLUMNS = [C1_CMD, C1_SEN, C2_CMD, C2_SEN, C3_CMD, C3_SEN]
+ALL_COLUMNS = [C1_CMD, C1_SEN, C2_CMD, C2_SEN, C3_CMD, C3_SEN, PAD]
 
 # (相对毫秒, 该时刻信号变化)，按时间升序排列
+# 104/206 两个 PAD 变化用于制造“指令与传感器之间隔了若干行”的场景，验证行数差值。
 EVENTS = [
     (0.0, {}),
     (100.0, {C1_CMD: 1}),
-    (108.5, {C1_SEN: 1}),      # 气缸1 第1次：108.5 - 100 = 8.5 ms
+    (104.0, {PAD: 1}),
+    (108.5, {C1_SEN: 1}),      # 气缸1 第1次：108.5 - 100 = 8.5 ms，行数差 2
     (200.0, {C2_CMD: 1}),
-    (212.0, {C2_SEN: 1}),      # 气缸2 第1次：212 - 200 = 12 ms
+    (206.0, {PAD: 0}),
+    (212.0, {C2_SEN: 1}),      # 气缸2 第1次：212 - 200 = 12 ms，行数差 2
     (300.0, {C3_CMD: 1}),      # 气缸3：指令上升但传感器始终无上升沿
     (350.0, {C1_CMD: 0, C1_SEN: 0}),
     (400.0, {C1_CMD: 1}),
-    (403.25, {C1_SEN: 1}),     # 气缸1 第2次：403.25 - 400 = 3.25 ms
+    (403.25, {C1_SEN: 1}),     # 气缸1 第2次：403.25 - 400 = 3.25 ms，行数差 1
     (450.0, {C2_CMD: 0, C2_SEN: 0}),
     (500.0, {C2_CMD: 1}),
-    (505.75, {C2_SEN: 1}),     # 气缸2 第2次：505.75 - 500 = 5.75 ms
+    (505.75, {C2_SEN: 1}),     # 气缸2 第2次：505.75 - 500 = 5.75 ms，行数差 1
 ]
 
 BASE_NS = 5_000_000_000  # 起始时间戳 5s，模拟真实数据
+
+TS_UNIT = 1e-9   # 1 Timestamp = 1e-9 秒（纳秒）
+ROW_UNIT = 1e-3  # 1 行 = 1e-3 秒（测试用）
 
 EXPECTED = {
     '气缸1': [8.5, 3.25],
     '气缸2': [12.0, 5.75],
     '气缸3': [],  # 无有效响应，仅有一条“指令后无传感器上升沿”
+}
+EXPECTED_ROWS = {
+    '气缸1': [2, 1],
+    '气缸2': [2, 1],
 }
 
 DATA_DIR = PROJECT_DIR / 'test_data'
@@ -126,8 +137,20 @@ def mapping(name, cmd_col, sensor_col, enabled=True):
     return {'name': name, 'cmd_col': cmd_col, 'sensor_col': sensor_col, 'enabled': enabled}
 
 
+def analyze(file_path, mappings, ts_unit=TS_UNIT, row_unit=ROW_UNIT):
+    return app.analyze_single_file(file_path, mappings, ts_unit, row_unit)
+
+
+def normal_records(records):
+    return [r for r in records if r['状态'] == '正常']
+
+
 def normal_diffs(records):
-    return [r['响应间隔(ms)'] for r in records if r['状态'] == '正常']
+    return [r['Timestamp响应间隔(ms)'] for r in normal_records(records)]
+
+
+def normal_row_diffs(records):
+    return [r['行数差值(行)'] for r in normal_records(records)]
 
 
 def approx_equal(a, b, tol=1e-9):
@@ -196,34 +219,41 @@ def test_analyze_subsets(c, files):
     m2 = mapping('气缸2', C2_CMD, C2_SEN)
     m3 = mapping('气缸3', C3_CMD, C3_SEN)
 
-    rec = app.analyze_single_file(all_file, [m1])
-    c.check(sum(1 for r in rec if r['状态'] == '正常') == 2 and
+    rec = analyze(all_file, [m1])
+    c.check(len(normal_records(rec)) == 2 and
             [r['对应关系'] for r in rec] == ['气缸1'] * 2,
             '只分析气缸1 -> 2条记录且全部属于气缸1')
     c.check(normal_diffs(rec) == EXPECTED['气缸1'],
-            f'气缸1 响应间隔 = {EXPECTED["气缸1"]} ms（实际 {normal_diffs(rec)}）')
+            f'气缸1 Timestamp响应间隔 = {EXPECTED["气缸1"]} ms（实际 {normal_diffs(rec)}）')
+    c.check(normal_row_diffs(rec) == EXPECTED_ROWS['气缸1'],
+            f'气缸1 行数差值 = {EXPECTED_ROWS["气缸1"]} 行（实际 {normal_row_diffs(rec)}）')
 
-    rec = app.analyze_single_file(all_file, [m2])
+    rec = analyze(all_file, [m2])
     c.check([r['对应关系'] for r in rec] == ['气缸2'] * 2 and
             normal_diffs(rec) == EXPECTED['气缸2'],
             f'只分析气缸2 -> 响应间隔 = {EXPECTED["气缸2"]} ms（实际 {normal_diffs(rec)}）')
+    c.check(normal_row_diffs(rec) == EXPECTED_ROWS['气缸2'],
+            f'气缸2 行数差值 = {EXPECTED_ROWS["气缸2"]} 行（实际 {normal_row_diffs(rec)}）')
 
-    rec = app.analyze_single_file(all_file, [m3])
+    rec = analyze(all_file, [m3])
     c.check(len(rec) == 1 and rec[0]['状态'] == '指令后无传感器上升沿' and
-            rec[0]['传感器上升沿时间(ns)'] == '未找到',
-            '只分析气缸3 -> 1条“指令后无传感器上升沿”')
+            rec[0]['传感器上升沿时间(Timestamp)'] == '未找到' and
+            rec[0]['传感器上升沿行号'] == '未找到',
+            '只分析气缸3 -> 1条“指令后无传感器上升沿”，时间/行号均为“未找到”')
+    c.check(rec[0]['指令上升沿行号'] == 8,
+            f'气缸3 指令上升沿位于第8行（实际 {rec[0]["指令上升沿行号"]}）')
 
-    rec = app.analyze_single_file(all_file, [m1, m2])
+    rec = analyze(all_file, [m1, m2])
     names = [r['对应关系'] for r in rec]
     c.check(len(rec) == 4 and '气缸3' not in names and
             names.count('气缸1') == 2 and names.count('气缸2') == 2,
             '分析气缸1+气缸2 -> 共4条记录，不含气缸3')
 
-    rec = app.analyze_single_file(all_file, [m1, m3])
+    rec = analyze(all_file, [m1, m3])
     c.check(len(rec) == 3 and [r['对应关系'] for r in rec] == ['气缸1', '气缸1', '气缸3'],
             '分析气缸1+气缸3（跳过气缸2）-> 共3条记录')
 
-    rec = app.analyze_single_file(all_file, [m1, m2, m3])
+    rec = analyze(all_file, [m1, m2, m3])
     c.check(len(rec) == 5, '3组全分析 -> 共5条记录')
 
 
@@ -233,15 +263,16 @@ def test_single_file_and_missing(c, files):
     m2 = mapping('气缸2', C2_CMD, C2_SEN)
     m3 = mapping('气缸3', C3_CMD, C3_SEN)
 
-    rec = app.analyze_single_file(str(files['only_pair2']), [m2])
-    c.check(normal_diffs(rec) == EXPECTED['气缸2'],
-            '只含气缸2列的文件 -> 仅分析气缸2仍正常出结果')
+    rec = analyze(str(files['only_pair2']), [m2])
+    c.check(normal_diffs(rec) == EXPECTED['气缸2'] and
+            normal_row_diffs(rec) == EXPECTED_ROWS['气缸2'],
+            '只含气缸2列的文件 -> Timestamp/行数两种口径均正常')
 
-    rec = app.analyze_single_file(str(files['only_pair2']), [m1])
+    rec = analyze(str(files['only_pair2']), [m1])
     c.check(len(rec) == 1 and rec[0]['状态'].startswith('缺少指令列'),
             '只含气缸2列的文件 -> 分析气缸1时提示缺少指令列（不中断其它组）')
 
-    rec = app.analyze_single_file(str(files['missing_sensor3']), [m3])
+    rec = analyze(str(files['missing_sensor3']), [m3])
     c.check(len(rec) == 1 and rec[0]['状态'].startswith('缺少传感器列'),
             '缺少气缸3传感器列 -> 提示缺少传感器列')
 
@@ -249,56 +280,110 @@ def test_single_file_and_missing(c, files):
 def test_scientific_timestamps(c, files):
     print('\n[4] 科学计数法时间戳精度')
     m1 = mapping('气缸1', C1_CMD, C1_SEN)
-    rec = app.analyze_single_file(str(files['all_three_sci']), [m1])
+    rec = analyze(str(files['all_three_sci']), [m1])
     c.check(normal_diffs(rec) == EXPECTED['气缸1'],
             '科学计数法时间戳下气缸1结果仍为 8.5 / 3.25 ms')
+    c.check(normal_row_diffs(rec) == EXPECTED_ROWS['气缸1'],
+            '科学计数法时间戳下行数差值仍为 2 / 1 行')
 
 
 def test_summary(c, files):
-    print('\n[5] 统计汇总（仅包含本次分析的关系对）')
+    print('\n[5] 统计汇总（Timestamp 与行数两种口径）')
     m2 = mapping('气缸2', C2_CMD, C2_SEN)
-    rec = app.analyze_single_file(str(files['all_three']), [m2])
+    rec = analyze(str(files['all_three']), [m2])
     summary = app.compute_summary(rec)
     c.check(len(summary) == 1 and summary.iloc[0]['对应关系'] == '气缸2',
             '只分析气缸2 -> 汇总表只有气缸2一行')
     row = summary.iloc[0]
     c.check(row['有效次数'] == 2 and
-            approx_equal(row['平均响应(ms)'], 8.875) and
-            approx_equal(row['最大响应(ms)'], 12.0) and
-            approx_equal(row['最小响应(ms)'], 5.75),
-            '气缸2 汇总 = 次数2 / 平均8.875 / 最大12 / 最小5.75')
+            approx_equal(row['Timestamp平均响应(ms)'], 8.875) and
+            approx_equal(row['Timestamp最大响应(ms)'], 12.0) and
+            approx_equal(row['Timestamp最小响应(ms)'], 5.75),
+            'Timestamp 口径 = 次数2 / 平均8.875 / 最大12 / 最小5.75')
+    c.check(approx_equal(row['行数平均差值(行)'], 1.5) and
+            row['行数最大差值(行)'] == 2 and row['行数最小差值(行)'] == 1,
+            '行数差值 = 平均1.5 / 最大2 / 最小1')
+    c.check(approx_equal(row['行数平均响应(ms)'], 1.5) and
+            approx_equal(row['行数最大响应(ms)'], 2.0) and
+            approx_equal(row['行数最小响应(ms)'], 1.0),
+            '行数响应间隔(1行=1e-3秒) = 平均1.5 / 最大2 / 最小1 ms')
 
     m1 = mapping('气缸1', C1_CMD, C1_SEN)
     m3 = mapping('气缸3', C3_CMD, C3_SEN)
-    rec2 = app.analyze_single_file(str(files['all_three']), [m1, m3])
+    rec2 = analyze(str(files['all_three']), [m1, m3])
     summary2 = app.compute_summary(rec2)
     c.check(set(summary2['对应关系']) == {'气缸1'},
             '分析气缸1+气缸3 -> 汇总表只出现有有效数据的气缸1')
 
 
+def test_units(c, files):
+    print('\n[6] 单位解析与两种口径独立换算')
+    m1 = mapping('气缸1', C1_CMD, C1_SEN)
+    file_path = str(files['all_three'])
+
+    value, err = app.parse_unit_seconds('1e-9', 'Timestamp')
+    c.check(err is None and approx_equal(value, 1e-9), '解析 1e-9 -> 有效单位')
+    value, err = app.parse_unit_seconds('', '行数')
+    c.check(value is None and err is None, '留空 -> 不换算且不报错')
+    value, err = app.parse_unit_seconds('-1', '行数')
+    c.check(value is None and err is not None, '负数 -> 报错')
+    value, err = app.parse_unit_seconds('abc', 'Timestamp')
+    c.check(value is None and err is not None, '非数字 -> 报错')
+    value, err = app.parse_unit_seconds('inf', '行数')
+    c.check(value is None and err is not None, '无穷大 -> 报错')
+
+    rec = app.analyze_single_file(file_path, [m1])
+    c.check(all(r['Timestamp响应间隔(ms)'] == '-' and r['行数响应间隔(ms)'] == '-'
+                for r in normal_records(rec)),
+            '两个单位都留空 -> 响应间隔列均为 "-"，原始差值仍保留')
+    c.check([r['Timestamp差值(Timestamp)'] for r in normal_records(rec)] == [8_500_000, 3_250_000],
+            '单位留空时 Timestamp 原始差值仍正常输出')
+
+    rec = app.analyze_single_file(file_path, [m1], ts_unit_seconds=1e-9)
+    c.check(normal_diffs(rec) == EXPECTED['气缸1'] and
+            all(r['行数响应间隔(ms)'] == '-' for r in normal_records(rec)),
+            '仅设置 Timestamp 单位 -> 只换算 Timestamp 口径')
+
+    rec = app.analyze_single_file(file_path, [m1], row_unit_seconds=1e-3)
+    c.check([r['行数响应间隔(ms)'] for r in normal_records(rec)] == [2.0, 1.0] and
+            all(r['Timestamp响应间隔(ms)'] == '-' for r in normal_records(rec)),
+            '仅设置行数单位 -> 只换算行数口径（2 / 1 ms）')
+
+
 def test_excel_export(c, files):
-    print('\n[6] Excel 导出：配置页只记录实际分析的关系对')
+    print('\n[7] Excel 导出：新表头、独立单位与配置页')
     m2 = mapping('气缸2', C2_CMD, C2_SEN)
-    rec = app.analyze_single_file(str(files['all_three']), [m2])
+    rec = analyze(str(files['all_three']), [m2])
     summary = app.compute_summary(rec)
     output = DATA_DIR / '验证输出_仅气缸2.xlsx'
     if output.exists():
         output.unlink()
-    app.export_to_excel(rec, summary, str(output), str(DATA_DIR), [m2])
+    app.export_to_excel(rec, summary, str(output), str(DATA_DIR), [m2], TS_UNIT, ROW_UNIT)
 
     import pandas as pd
     with pd.ExcelFile(output) as xls:
         c.check(set(xls.sheet_names) == {'配置', '响应间隔明细', '统计汇总'},
                 'Excel 包含配置/明细/统计汇总三张表')
         config = pd.read_excel(xls, sheet_name='配置', header=None)
+        detail = pd.read_excel(xls, sheet_name='响应间隔明细')
+        summary_sheet = pd.read_excel(xls, sheet_name='统计汇总')
     text = '\n'.join(str(v) for v in config.values.flatten())
     c.check(C2_CMD in text and C2_SEN in text and C1_CMD not in text and C3_CMD not in text,
             '配置页只包含气缸2映射，不含未选中的气缸1/气缸3')
+    c.check('Timestamp单位' in text and '行数单位' in text and '1 Timestamp = 1e-09 秒' in text,
+            '配置页记录 Timestamp 与行数两个独立单位')
+
+    c.check(list(detail.columns) == app.DETAIL_COLUMNS,
+            f'明细表头与列定义一致（实际 {list(detail.columns)}）')
+    c.check(list(summary_sheet.columns) == app.SUMMARY_COLUMNS,
+            '汇总表头包含 Timestamp 与行数两套统计列')
+    c.check('行数差值(行)' in detail.columns and '指令上升沿行号' in detail.columns,
+            '明细表包含行号与行数差值列')
 
 
 def main():
     print('=' * 70)
-    print('生成测试 CSV 并验证“可选1~3组关系对”改动')
+    print('生成测试 CSV 并验证：可选1~3组关系对 + 行数差值 + 独立单位')
     print('=' * 70)
 
     files = generate_test_csvs()
@@ -312,6 +397,7 @@ def main():
     test_single_file_and_missing(c, files)
     test_scientific_timestamps(c, files)
     test_summary(c, files)
+    test_units(c, files)
     test_excel_export(c, files)
 
     print('\n' + '=' * 70)

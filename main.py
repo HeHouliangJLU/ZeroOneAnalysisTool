@@ -5,9 +5,15 @@
 功能：读取文件夹内所有CSV文件，计算气缸锁止指令下发到对应锁定传感器信号反应的间隔时间。
       检测指令信号0→1的上升沿，索引该时刻后最近的传感器信号0→1上升沿，计算时间差。
       支持1~3组指令-传感器对应关系（可只勾选并分析其中任意1组或2组），结果输出为Excel。
-时间戳单位：纳秒（ns），输出间隔单位：毫秒（ms）
+
+两种时间口径：
+      1) Timestamp 差值：传感器时间戳 - 指令时间戳；
+      2) 行数差值：传感器行号 - 指令行号。
+      由于 Timestamp 的绝对单位不确定，界面中手工填写单位：
+      “1 Timestamp = ? 秒”“1 行 = ? 秒”，两种口径相互独立，留空则只输出原始差值。
 """
 
+import math
 import os
 import sys
 import glob
@@ -15,7 +21,6 @@ import traceback
 from datetime import datetime
 
 import pandas as pd
-import numpy as np
 
 try:
     import tkinter as tk
@@ -24,15 +29,91 @@ except ImportError:
     print("错误：未找到 tkinter，请确保 Python 安装时包含了 tcl/tk 支持。")
     sys.exit(1)
 
-from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
-from openpyxl.utils.dataframe import dataframe_to_rows
+from openpyxl.styles import Font, Alignment, PatternFill
+
+
+# ==================== 列定义 ====================
+
+# 明细表列名（导出Excel时按此顺序）
+DETAIL_COLUMNS = [
+    '文件名',
+    '对应关系',
+    '序号',
+    '指令上升沿时间(Timestamp)',
+    '传感器上升沿时间(Timestamp)',
+    'Timestamp差值(Timestamp)',
+    'Timestamp响应间隔(ms)',
+    '指令上升沿行号',
+    '传感器上升沿行号',
+    '行数差值(行)',
+    '行数响应间隔(ms)',
+    '状态',
+]
+
+# 汇总表列名
+SUMMARY_COLUMNS = [
+    '文件名',
+    '对应关系',
+    '有效次数',
+    'Timestamp平均响应(ms)',
+    'Timestamp最大响应(ms)',
+    'Timestamp最小响应(ms)',
+    '行数平均差值(行)',
+    '行数最大差值(行)',
+    '行数最小差值(行)',
+    '行数平均响应(ms)',
+    '行数最大响应(ms)',
+    '行数最小响应(ms)',
+]
 
 
 # ==================== 核心计算逻辑 ====================
 
+def parse_unit_seconds(text, label):
+    """
+    解析界面输入的“1 <label> = ? 秒”。
+    留空返回 (None, None)，表示不换算该口径的响应时间；非法输入返回 (None, 错误信息)。
+    """
+    text = (text or '').strip()
+    if not text:
+        return None, None
+    try:
+        value = float(text)
+    except ValueError:
+        return None, f"{label}单位格式错误：{text}，请输入正数（秒）或留空。"
+    if not math.isfinite(value) or value <= 0:
+        return None, f"{label}单位必须为正数（秒）或留空。"
+    return value, None
+
+
+def format_unit_text(unit_seconds, label):
+    """将单位数值格式化为报告中的说明文字。"""
+    if unit_seconds is None:
+        return '未设置（该口径只输出原始差值，不换算响应时间）'
+    return f'1 {label} = {unit_seconds:g} 秒'
+
+
+def make_record(filename, map_name, status, seq='-'):
+    """构造一条明细记录（各数值列默认填充 '-'）。"""
+    return {
+        '文件名': filename,
+        '对应关系': map_name,
+        '序号': seq,
+        '指令上升沿时间(Timestamp)': '-',
+        '传感器上升沿时间(Timestamp)': '-',
+        'Timestamp差值(Timestamp)': '-',
+        'Timestamp响应间隔(ms)': '-',
+        '指令上升沿行号': '-',
+        '传感器上升沿行号': '-',
+        '行数差值(行)': '-',
+        '行数响应间隔(ms)': '-',
+        '状态': status,
+    }
+
+
 def parse_timestamp_to_int64(series):
     """
-    将 timestamp 列安全转换为 int64（纳秒）。
+    将 timestamp 列安全转换为 int64（原始数值）。
     支持科学计数法字符串（如 4.815901363412421e+18）和纯数字。
     避免 float64 精度丢失。
     """
@@ -54,14 +135,14 @@ def parse_timestamp_to_int64(series):
     return series.apply(safe_convert)
 
 
-def detect_rising_edges(timestamps, values):
+def detect_rising_edges(timestamps, values, row_numbers):
     """
     检测 0→1 的上升沿。
-    返回上升沿发生的时间戳列表（int64 纳秒）。
+    返回 [(时间戳, 行号), ...]；行号为该行在 CSV 数据中的序号（不含表头，从 1 开始）。
     """
-    rising_times = []
+    rising_edges = []
     prev_val = None
-    for ts, val in zip(timestamps, values):
+    for ts, val, row_no in zip(timestamps, values, row_numbers):
         if pd.isna(ts) or pd.isna(val):
             continue
         try:
@@ -70,18 +151,18 @@ def detect_rising_edges(timestamps, values):
             continue
         if val_int == 1:
             if prev_val is None or prev_val == 0:
-                rising_times.append(int(ts))
+                rising_edges.append((int(ts), row_no))
         prev_val = val_int
-    return rising_times
+    return rising_edges
 
 
 def find_next_rising_edge(rising_edges, after_time):
     """
-    在 rising_edges 列表中找到第一个大于 after_time 的值。
+    在 rising_edges 列表中找到第一个大于 after_time 的 (时间戳, 行号)。
     """
-    for t in rising_edges:
-        if t > after_time:
-            return t
+    for ts, row_no in rising_edges:
+        if ts > after_time:
+            return ts, row_no
     return None
 
 
@@ -121,9 +202,12 @@ def build_mappings(raw_items):
     return mappings, None
 
 
-def analyze_single_file(file_path, mappings):
+def analyze_single_file(file_path, mappings, ts_unit_seconds=None, row_unit_seconds=None):
     """
     分析单个CSV文件。
+
+    ts_unit_seconds: 1 个 Timestamp 等于多少秒；None 表示不换算。
+    row_unit_seconds: 1 行等于多少秒；None 表示不换算。
     """
     results = []
     filename = os.path.basename(file_path)
@@ -135,35 +219,26 @@ def analyze_single_file(file_path, mappings):
         try:
             df = pd.read_csv(file_path, dtype=str, encoding='gbk')
         except Exception as e:
-            results.append({
-                '文件名': filename, '对应关系': '-', '序号': '-',
-                '指令上升沿时间(ns)': '-', '传感器上升沿时间(ns)': '-',
-                '响应间隔(ms)': '-', '状态': f'文件读取失败: {str(e)[:50]}'
-            })
+            results.append(make_record(filename, '-', f'文件读取失败: {str(e)[:50]}'))
             return results
     except Exception as e:
-        results.append({
-            '文件名': filename, '对应关系': '-', '序号': '-',
-            '指令上升沿时间(ns)': '-', '传感器上升沿时间(ns)': '-',
-            '响应间隔(ms)': '-', '状态': f'文件读取失败: {str(e)[:50]}'
-        })
+        results.append(make_record(filename, '-', f'文件读取失败: {str(e)[:50]}'))
         return results
 
     # 检查 timestamp 列是否存在（默认第一列）
     if len(df.columns) == 0:
-        results.append({
-            '文件名': filename, '对应关系': '-', '序号': '-',
-            '指令上升沿时间(ns)': '-', '传感器上升沿时间(ns)': '-',
-            '响应间隔(ms)': '-', '状态': '文件为空或缺少列'
-        })
+        results.append(make_record(filename, '-', '文件为空或缺少列'))
         return results
 
     ts_col = df.columns[0]  # A列
+    # 行号：CSV 数据行序号（不含表头，从1开始）；排序后仍跟随原始行
+    df['__row_no'] = range(1, len(df) + 1)
     df['timestamp_int'] = parse_timestamp_to_int64(df[ts_col])
 
-    # 按时间排序（确保时序正确）
-    df = df.sort_values('timestamp_int').reset_index(drop=True)
+    # 按时间排序（使用稳定排序，相同时间戳保持原始行顺序）
+    df = df.sort_values('timestamp_int', kind='mergesort').reset_index(drop=True)
     timestamps = df['timestamp_int'].tolist()
+    row_numbers = df['__row_no'].tolist()
 
     for mapping in mappings:
         cmd_col = mapping['cmd_col']
@@ -172,86 +247,122 @@ def analyze_single_file(file_path, mappings):
 
         # 检查列是否存在
         if cmd_col not in df.columns:
-            results.append({
-                '文件名': filename, '对应关系': map_name, '序号': '-',
-                '指令上升沿时间(ns)': '-', '传感器上升沿时间(ns)': '-',
-                '响应间隔(ms)': '-', '状态': f'缺少指令列: {cmd_col}'
-            })
+            results.append(make_record(filename, map_name, f'缺少指令列: {cmd_col}'))
             continue
         if sensor_col not in df.columns:
-            results.append({
-                '文件名': filename, '对应关系': map_name, '序号': '-',
-                '指令上升沿时间(ns)': '-', '传感器上升沿时间(ns)': '-',
-                '响应间隔(ms)': '-', '状态': f'缺少传感器列: {sensor_col}'
-            })
+            results.append(make_record(filename, map_name, f'缺少传感器列: {sensor_col}'))
             continue
 
         # 转数值
         cmd_vals = pd.to_numeric(df[cmd_col], errors='coerce').tolist()
         sensor_vals = pd.to_numeric(df[sensor_col], errors='coerce').tolist()
 
-        # 检测上升沿
-        cmd_rising = detect_rising_edges(timestamps, cmd_vals)
-        sensor_rising = detect_rising_edges(timestamps, sensor_vals)
+        # 检测上升沿（同时保留行号）
+        cmd_rising = detect_rising_edges(timestamps, cmd_vals, row_numbers)
+        sensor_rising = detect_rising_edges(timestamps, sensor_vals, row_numbers)
 
         if not cmd_rising:
-            results.append({
-                '文件名': filename, '对应关系': map_name, '序号': '-',
-                '指令上升沿时间(ns)': '-', '传感器上升沿时间(ns)': '-',
-                '响应间隔(ms)': '-', '状态': '指令列无0→1跳变'
-            })
+            results.append(make_record(filename, map_name, '指令列无0→1跳变'))
             continue
 
         # 对每个指令上升沿，找最近的后续传感器上升沿
-        for idx, cmd_time in enumerate(cmd_rising, start=1):
-            sensor_time = find_next_rising_edge(sensor_rising, cmd_time)
-            if sensor_time is not None:
-                diff_ns = sensor_time - cmd_time
-                diff_ms = diff_ns / 1_000_000.0  # 纳秒 → 毫秒
-                results.append({
-                    '文件名': filename, '对应关系': map_name, '序号': idx,
-                    '指令上升沿时间(ns)': cmd_time, '传感器上升沿时间(ns)': sensor_time,
-                    '响应间隔(ms)': round(diff_ms, 3), '状态': '正常'
+        for idx, (cmd_time, cmd_row) in enumerate(cmd_rising, start=1):
+            next_edge = find_next_rising_edge(sensor_rising, cmd_time)
+            if next_edge is not None:
+                sensor_time, sensor_row = next_edge
+                ts_diff = sensor_time - cmd_time
+                row_diff = sensor_row - cmd_row
+
+                record = make_record(filename, map_name, '正常', idx)
+                record.update({
+                    '指令上升沿时间(Timestamp)': cmd_time,
+                    '传感器上升沿时间(Timestamp)': sensor_time,
+                    'Timestamp差值(Timestamp)': ts_diff,
+                    'Timestamp响应间隔(ms)': (
+                        round(ts_diff * ts_unit_seconds * 1000.0, 3)
+                        if ts_unit_seconds is not None else '-'
+                    ),
+                    '指令上升沿行号': cmd_row,
+                    '传感器上升沿行号': sensor_row,
+                    '行数差值(行)': row_diff,
+                    '行数响应间隔(ms)': (
+                        round(row_diff * row_unit_seconds * 1000.0, 3)
+                        if row_unit_seconds is not None else '-'
+                    ),
                 })
+                results.append(record)
             else:
-                results.append({
-                    '文件名': filename, '对应关系': map_name, '序号': idx,
-                    '指令上升沿时间(ns)': cmd_time, '传感器上升沿时间(ns)': '未找到',
-                    '响应间隔(ms)': '-', '状态': '指令后无传感器上升沿'
+                record = make_record(filename, map_name, '指令后无传感器上升沿', idx)
+                record.update({
+                    '指令上升沿时间(Timestamp)': cmd_time,
+                    '传感器上升沿时间(Timestamp)': '未找到',
+                    '指令上升沿行号': cmd_row,
+                    '传感器上升沿行号': '未找到',
                 })
+                results.append(record)
 
     return results
 
 
 def compute_summary(detail_records):
     """
-    根据明细记录计算统计汇总。
+    根据明细记录计算统计汇总（Timestamp 与行数两种口径分别统计）。
     """
     valid = [r for r in detail_records if r['状态'] == '正常']
     if not valid:
-        return pd.DataFrame(columns=['文件名', '对应关系', '有效次数', '平均响应(ms)', '最大响应(ms)', '最小响应(ms)'])
+        return pd.DataFrame(columns=SUMMARY_COLUMNS)
 
     df = pd.DataFrame(valid)
-    df['响应间隔(ms)'] = pd.to_numeric(df['响应间隔(ms)'], errors='coerce')
+    df['_有效'] = 1
+    for col in ['Timestamp响应间隔(ms)', '行数差值(行)', '行数响应间隔(ms)']:
+        df[col] = pd.to_numeric(df[col], errors='coerce')
 
-    # 注意：SeriesGroupBy 的命名聚合只接受函数名（pandas 3 不再接受
-    # ('列名', 'mean') 这种元组写法，否则会抛出 TypeError）。
-    summary = df.groupby(['文件名', '对应关系'])['响应间隔(ms)'].agg(
-        有效次数='count',
-        平均响应_ms='mean',
-        最大响应_ms='max',
-        最小响应_ms='min'
+    summary = df.groupby(['文件名', '对应关系']).agg(
+        有效次数=('_有效', 'count'),
+        Timestamp平均响应_ms=('Timestamp响应间隔(ms)', 'mean'),
+        Timestamp最大响应_ms=('Timestamp响应间隔(ms)', 'max'),
+        Timestamp最小响应_ms=('Timestamp响应间隔(ms)', 'min'),
+        行数平均差值_行=('行数差值(行)', 'mean'),
+        行数最大差值_行=('行数差值(行)', 'max'),
+        行数最小差值_行=('行数差值(行)', 'min'),
+        行数平均响应_ms=('行数响应间隔(ms)', 'mean'),
+        行数最大响应_ms=('行数响应间隔(ms)', 'max'),
+        行数最小响应_ms=('行数响应间隔(ms)', 'min'),
     ).reset_index()
 
-    summary['平均响应(ms)'] = summary['平均响应_ms'].round(3)
-    summary['最大响应(ms)'] = summary['最大响应_ms'].round(3)
-    summary['最小响应(ms)'] = summary['最小响应_ms'].round(3)
-    summary = summary[['文件名', '对应关系', '有效次数', '平均响应(ms)', '最大响应(ms)', '最小响应(ms)']]
+    summary = summary.rename(columns={
+        'Timestamp平均响应_ms': 'Timestamp平均响应(ms)',
+        'Timestamp最大响应_ms': 'Timestamp最大响应(ms)',
+        'Timestamp最小响应_ms': 'Timestamp最小响应(ms)',
+        '行数平均差值_行': '行数平均差值(行)',
+        '行数最大差值_行': '行数最大差值(行)',
+        '行数最小差值_行': '行数最小差值(行)',
+        '行数平均响应_ms': '行数平均响应(ms)',
+        '行数最大响应_ms': '行数最大响应(ms)',
+        '行数最小响应_ms': '行数最小响应(ms)',
+    })
+    summary = summary[SUMMARY_COLUMNS]
+
+    ms_cols = [c for c in SUMMARY_COLUMNS if c.endswith('(ms)')]
+    row_cols = [c for c in SUMMARY_COLUMNS if c.endswith('(行)')]
+    for col in ms_cols:
+        summary[col] = summary[col].round(3)
+    for col in row_cols:
+        if '平均' in col:
+            summary[col] = summary[col].round(2)
+        else:
+            # 最大/最小行数差值保持整数
+            summary[col] = summary[col].apply(lambda v: int(v) if pd.notna(v) else v)
+
+    # 对应单位未设置时，相关数值列为 NaN，统一显示为 '-'
+    for col in ms_cols + row_cols:
+        summary[col] = summary[col].apply(lambda v: '-' if pd.isna(v) else v)
 
     return summary
 
 
-def export_to_excel(detail_records, summary_df, output_path, folder_path, mappings):
+def export_to_excel(detail_records, summary_df, output_path, folder_path, mappings,
+                    ts_unit_seconds=None, row_unit_seconds=None):
     """
     导出结果到 Excel，包含配置、明细、汇总三张表。
     """
@@ -260,20 +371,26 @@ def export_to_excel(detail_records, summary_df, output_path, folder_path, mappin
         config_data = []
         config_data.append(['分析时间', datetime.now().strftime('%Y-%m-%d %H:%M:%S')])
         config_data.append(['数据文件夹', folder_path])
-        config_data.append(['时间戳单位', '纳秒（ns）'])
-        config_data.append(['输出间隔单位', '毫秒（ms）'])
+        config_data.append(['Timestamp单位', format_unit_text(ts_unit_seconds, 'Timestamp')])
+        config_data.append(['行数单位', format_unit_text(row_unit_seconds, '行')])
         config_data.append([])
         config_data.append(['对应关系', '指令列', '传感器列'])
         for m in mappings:
             config_data.append([m['name'], m['cmd_col'], m['sensor_col']])
         config_data.append([])
-        config_data.append(['计算口径', '检测指令信号0→1上升沿，索引该时刻后最近的传感器信号0→1上升沿，取时间差（传感器时刻 - 指令时刻）'])
+        config_data.append([
+            '计算口径',
+            '检测指令信号0→1上升沿，索引该时刻后最近的传感器信号0→1上升沿；'
+            'Timestamp差值 = 传感器时刻 - 指令时刻，行数差值 = 传感器行号 - 指令行号；'
+            '响应间隔(ms) = 差值 × 单位（秒）× 1000'
+        ])
+        config_data.append(['行号说明', '行号为CSV数据行序号（不含表头，从1开始）'])
 
         config_df = pd.DataFrame(config_data)
         config_df.to_excel(writer, sheet_name='配置', index=False, header=False)
 
         # ===== Sheet2: 响应间隔明细 =====
-        detail_df = pd.DataFrame(detail_records)
+        detail_df = pd.DataFrame(detail_records, columns=DETAIL_COLUMNS)
         detail_df.to_excel(writer, sheet_name='响应间隔明细', index=False)
 
         # ===== Sheet3: 统计汇总 =====
@@ -285,7 +402,7 @@ def export_to_excel(detail_records, summary_df, output_path, folder_path, mappin
         # 配置表格式
         ws_config = wb['配置']
         ws_config.column_dimensions['A'].width = 18
-        ws_config.column_dimensions['B'].width = 50
+        ws_config.column_dimensions['B'].width = 70
         ws_config.column_dimensions['C'].width = 50
         for row in ws_config.iter_rows():
             for cell in row:
@@ -302,9 +419,20 @@ def export_to_excel(detail_records, summary_df, output_path, folder_path, mappin
             cell.font = header_font
             cell.alignment = Alignment(horizontal='center', vertical='center')
 
-        col_widths = {'A': 30, 'B': 12, 'C': 8, 'D': 22, 'E': 22, 'F': 15, 'G': 22}
+        col_widths = {
+            'A': 30, 'B': 12, 'C': 6,
+            'D': 24, 'E': 24,
+            'F': 20, 'G': 20,
+            'H': 12, 'I': 12,
+            'J': 14, 'K': 18, 'L': 22,
+        }
         for col, width in col_widths.items():
             ws_detail.column_dimensions[col].width = width
+
+        # 时间戳、行号、差值为大整数，避免Excel显示为科学计数法
+        for row_idx in range(2, ws_detail.max_row + 1):
+            for col_idx in (4, 5, 6, 8, 9, 10):
+                ws_detail.cell(row=row_idx, column=col_idx).number_format = '#,##0'
 
         # 异常行标红
         status_col_idx = None
@@ -325,7 +453,7 @@ def export_to_excel(detail_records, summary_df, output_path, folder_path, mappin
             cell.fill = header_fill
             cell.font = header_font
             cell.alignment = Alignment(horizontal='center', vertical='center')
-        for col in ['A', 'B', 'C', 'D', 'E', 'F']:
+        for col in 'ABCDEFGHIJKL':
             ws_summary.column_dimensions[col].width = 18
 
 # ==================== GUI 界面 ====================
@@ -334,8 +462,8 @@ class App:
     def __init__(self, root):
         self.root = root
         self.root.title("气缸锁止响应时间分析工具")
-        self.root.geometry("800x650")
-        self.root.minsize(750, 600)
+        self.root.geometry("900x780")
+        self.root.minsize(860, 700)
 
         self.folder_path = tk.StringVar()
         self.csv_files = []
@@ -403,6 +531,27 @@ class App:
         # 预填气缸1（根据你之前提供的示例列名）
         self.mapping_vars[0]['cmd'].set('LIR RS_LS_VAL_LOK_SWAP1_STATUS')
         self.mapping_vars[0]['sensor'].set('LIR RS_LS_RH_LOK_SWAP1_REACH')
+
+        # ===== 时间单位区 =====
+        frame_unit = ttk.LabelFrame(self.root, text="3. 时间单位（手工填写，两个口径相互独立）", padding=10)
+        frame_unit.pack(fill='x', padx=10, pady=5)
+
+        frame_unit_row = ttk.Frame(frame_unit)
+        frame_unit_row.pack(fill='x')
+
+        ttk.Label(frame_unit_row, text="1 Timestamp =").pack(side='left')
+        self.ts_unit_var = tk.StringVar(value='1e-9')
+        ttk.Entry(frame_unit_row, textvariable=self.ts_unit_var, width=14).pack(side='left', padx=4)
+        ttk.Label(frame_unit_row, text="秒").pack(side='left')
+
+        ttk.Label(frame_unit_row, text="1 行 =").pack(side='left', padx=(30, 0))
+        self.row_unit_var = tk.StringVar(value='')
+        ttk.Entry(frame_unit_row, textvariable=self.row_unit_var, width=14).pack(side='left', padx=4)
+        ttk.Label(frame_unit_row, text="秒").pack(side='left')
+
+        ttk.Label(frame_unit,
+                  text="留空表示不换算该口径的响应时间（仍输出原始差值）；默认 Timestamp 按 1e-9 秒（纳秒）处理。",
+                  foreground='#666666').pack(fill='x', pady=(4, 0))
 
         # ===== 操作区 =====
         frame_action = ttk.Frame(self.root, padding=10)
@@ -495,6 +644,16 @@ class App:
             messagebox.showwarning("提示", "请先选择有效的文件夹。")
             return
 
+        # 解析手工填写的单位（两个口径独立，留空表示不换算）
+        ts_unit, err_ts = parse_unit_seconds(self.ts_unit_var.get(), 'Timestamp')
+        if err_ts:
+            messagebox.showwarning("提示", err_ts)
+            return
+        row_unit, err_row = parse_unit_seconds(self.row_unit_var.get(), '行数')
+        if err_row:
+            messagebox.showwarning("提示", err_row)
+            return
+
         # 收集映射配置（允许只勾选/配置其中1组或2组）
         raw_items = []
         for i, mv in enumerate(self.mapping_vars):
@@ -517,12 +676,14 @@ class App:
         self.log(f"开始分析 {len(self.csv_files)} 个文件...")
         self.log("本次分析的关系对：" + "；".join(
             f"{m['name']}（{m['cmd_col']} → {m['sensor_col']}）" for m in mappings))
+        self.log(f"Timestamp单位：{format_unit_text(ts_unit, 'Timestamp')}")
+        self.log(f"行数单位：{format_unit_text(row_unit, '行')}")
 
         all_details = []
         try:
             for i, file_path in enumerate(self.csv_files, start=1):
                 self.log(f"[{i}/{len(self.csv_files)}] 正在处理: {os.path.basename(file_path)}")
-                details = analyze_single_file(file_path, mappings)
+                details = analyze_single_file(file_path, mappings, ts_unit, row_unit)
                 all_details.extend(details)
                 normal_count = sum(1 for d in details if d['状态'] == '正常')
                 self.log(f"  -> 提取到 {normal_count} 条有效响应记录。")
@@ -534,7 +695,8 @@ class App:
             output_filename = f"气缸响应时间分析_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
             output_path = os.path.join(folder, output_filename)
             self.log(f"正在导出Excel: {output_filename}")
-            export_to_excel(all_details, summary_df, output_path, folder, mappings)
+            export_to_excel(all_details, summary_df, output_path, folder, mappings,
+                            ts_unit, row_unit)
 
             self.log("✅ 分析完成！")
             messagebox.showinfo("完成", f"分析完成！\n结果已保存至:\n{output_path}")
